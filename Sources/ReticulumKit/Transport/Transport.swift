@@ -74,13 +74,37 @@ public actor Transport {
     /// Callbacks for validated incoming announces.
     private var announceCallbacks: [@Sendable (AnnounceResult) async -> Void] = []
 
+    /// Optional directory for persisting `destination_table.json`.
+    private let storageDirectory: URL?
+
+    /// Debounced persist of the routing table.
+    private var persistTask: Task<Void, Never>?
+
     /// Logger for transport events.
     private let logger = Logger(label: "reticulumkit.transport")
 
     // MARK: - Initialization
 
-    public init() {}
+    /// - Parameter storageDirectory: When set, learned paths are loaded via
+    ///   ``loadPersistedRoutes()`` and written after announce updates.
+    public init(storageDirectory: URL? = nil) {
+        self.storageDirectory = storageDirectory
+    }
 
+    /// Load `destination_table.json` from the configured storage directory.
+    public func loadPersistedRoutes() async {
+        await routingTable.load(from: storageDirectory)
+    }
+
+    private func persistRoutesSoon() {
+        guard storageDirectory != nil else { return }
+        persistTask?.cancel()
+        persistTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled else { return }
+            await self.routingTable.save(to: self.storageDirectory)
+        }
+    }
     // MARK: - Interface Management
 
     /// Register a network interface and start listening for incoming packets.
@@ -362,6 +386,7 @@ public actor Transport {
             }
         }
 
+        let emittedAt = Self.announceEmitted(at: result.randomHash)
         let entry = RouteEntry(
             destinationHash: result.destinationHash,
             publicKey: result.publicKey,
@@ -369,10 +394,16 @@ public actor Transport {
             appData: result.appData,
             hops: packet.header.hops,
             timestamp: Date(),
-            interfaceId: interface.interfaceId
+            interfaceId: interface.interfaceId,
+            emittedAt: emittedAt,
+            expires: Date().addingTimeInterval(RoutingTable.defaultExpiry),
+            randomBlobs: [result.randomHash]
         )
 
-        await routingTable.addEntry(entry)
+        let changed = await routingTable.addEntry(entry)
+        if changed {
+            persistRoutesSoon()
+        }
 
         // Notify announce callbacks
         for callback in announceCallbacks {
@@ -381,6 +412,12 @@ public actor Transport {
 
         // T-02-12: Log only first 4 bytes of destination hash
         logger.info("Announce accepted: \(result.destinationHash.data.prefix(4).hexEncodedString)")
+    }
+
+    /// Unix seconds encoded in announce `random_hash[5..<10]` (Python path timebase).
+    private static func announceEmitted(at randomHash: Data) -> UInt64 {
+        guard randomHash.count >= 10 else { return 0 }
+        return randomHash.subdata(in: 5..<10).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
     }
 
     // MARK: - Link Management
